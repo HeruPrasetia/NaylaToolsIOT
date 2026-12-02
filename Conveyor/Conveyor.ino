@@ -64,12 +64,12 @@ float calibration_factor = 105.0;
 // KONFIGURASI WIFI & SERVER API
 // ==========================================
 // Host & Port Backend Go (Plain HTTP / WS non-SSL)
-// const char* ws_host  = "ws.poradaan.com"; // HANYA IP / HOSTNAME SAJA, JANGAN pakai "http://"
-// const int   ws_port  = 80;
+const char* ws_host  = "ws.poradaan.com"; // HANYA IP / HOSTNAME SAJA, JANGAN pakai "http://"
+const int   ws_port  = 80;
 // const char* static_token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyX2lkIjoxLCJkZXZpY2VfaWQiOjEsInVzZXJfbmFtZSI6IkVTUDgyNjZfVGltYmFuZ2FuIiwibG9rYXNpX2lkIjoxLCJwZXJ1c2FoYWFuX2lkIjoiMSIsIm5hbWFfcGVydXNhaGFhbiI6Ik5heWxhVG9vbHMiLCJlbWFpbCI6ImhlcnUucHJhc2V0aUBnbWFpbC5jb20iLCJuYW1hX2RhdGFiYXNlIjoiZW5jX1p4Y3RtOXlBdFZEYmN5eEZnTTJBNmJNTER4UWU3bmFxek13eHV6RXliU0tkQzl3Ylo5Zm5VRHI4IiwiaWF0IjoxNzk0OTY0NDY3fQ.Eas_s8eA_bSIwCa4i4hqZrL8VZ__88OIV5vruWjmQRg";
 
-const char* ws_host  = "192.168.1.5"; // HANYA IP / HOSTNAME SAJA, JANGAN pakai "http://"
-const int   ws_port  = 3003;
+// const char* ws_host  = "192.168.1.5"; // HANYA IP / HOSTNAME SAJA, JANGAN pakai "http://"
+// const int   ws_port  = 3003;
 
 WebSocketsClient webSocket;
 String displayMessage;

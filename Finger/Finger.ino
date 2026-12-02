@@ -17,11 +17,11 @@ HardwareSerial mySerial(1);
 Adafruit_Fingerprint finger = Adafruit_Fingerprint(&mySerial);
 WebSocketsClient webSocket;
 
-const char* ws_host = "192.168.1.5";
+const char* ws_host = "192.168.1.8";
 const int ws_port = 3003;
 
 // Ubah token ini sesuai token device yang terdaftar di menu Master Device.
-const char* defaultStaticToken = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyX2lkIjoxLCJkZXZpY2VfaWQiOjIsInVzZXJfbmFtZSI6IkFCU0VOU0kiLCJsb2thc2lfaWQiOjEsInBlcnVzYWhhYW5faWQiOiIxIiwibmFtYV9wZXJ1c2FoYWFuIjoiTmF5bGFUb29scyIsImVtYWlsIjoiaGVydS5wcmFzZXRpQGdtYWlsLmNvbSIsIm5hbWFfZGF0YWJhc2UiOiJlbmNfZmlmTEZrR2JkU0s5T0hYTzBQTGhMZjRFa2lNcVIzNmM0MHJKNEdpMllrc3VjcnZ5NDVYX1EzSHUiLCJpYXQiOjE3OTU0ODAxNTZ9.8X5avdx14BEoCcsXbCZ258_vx7TZxTZ2MoCT_DcPpJs";
+const char* defaultStaticToken = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyX2lkIjoxLCJkZXZpY2VfaWQiOjIsInVzZXJfbmFtZSI6IkFCU0VOU0kiLCJsb2thc2lfaWQiOjEsInBlcnVzYWhhYW5faWQiOiIxIiwibmFtYV9wZXJ1c2FoYWFuIjoiTmF5bGFUb29scyIsImVtYWlsIjoiaGVydS5wcmFzZXRpQGdtYWlsLmNvbSIsIm5hbWFfZGF0YWJhc2UiOiJlbmNfTktITGxxc2VmOGlXMnhlanNiQ3BfU3VuT2ZrNVJ3UGx1eFQ2RGtnV1RQWi1fMUFVOUVJM2dUMkQiLCJpYXQiOjE3OTU5MzgxOTR9.xusVUEpi38nSyIXIb0ITsfuemgYxpjhYuPz-M7ekkVE";
 
 StaticJsonDocument<1024> config;
 String wifiSSID = "Anerira";
@@ -112,7 +112,70 @@ bool loadConfig() {
     saveConfig();
   }
   Serial.printf("[CONFIG] SSID: %s\n", wifiSSID.c_str());
+  Serial.printf("[CONFIG] PWD: %s\n", wifiPassword.c_str());
+  Serial.printf("[CONFIG] TOKEN: %s\n", staticToken.c_str());
   return true;
+}
+
+void scanAvailableWiFi() {
+  Serial.println("\n[WiFi] Memindai jaringan yang tersedia...");
+  int networkCount = WiFi.scanNetworks();
+  if (networkCount < 0) {
+    Serial.printf("[WiFi] Pemindaian gagal (kode=%d)\n", networkCount);
+    WiFi.scanDelete();
+    return;
+  }
+  if (networkCount == 0) {
+    Serial.println("[WiFi] Tidak ada jaringan ditemukan.");
+  }
+
+  for (int i = 0; i < networkCount; i++) {
+    String ssid = WiFi.SSID(i);
+    Serial.printf(
+      "%d) %s | RSSI: %d dBm | channel: %d | %s\n",
+      i + 1,
+      ssid.length() > 0 ? ssid.c_str() : "<SSID tersembunyi>",
+      WiFi.RSSI(i),
+      WiFi.channel(i),
+      WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? "terbuka" : "terproteksi"
+    );
+  }
+  WiFi.scanDelete();
+}
+
+void connectToWiFi() {
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(wifiSSID.c_str(), wifiPassword.c_str());
+  Serial.printf("[WiFi] Menghubungkan ke %s", wifiSSID.c_str());
+
+  unsigned long lastStatusLog = millis();
+  uint8_t failedAttempts = 0;
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+
+    if (millis() - lastStatusLog >= 10000) {
+      failedAttempts++;
+      Serial.printf(
+        "\n[WiFi] Percobaan koneksi ke-%u belum berhasil (status=%d).\n",
+        failedAttempts,
+        WiFi.status()
+      );
+      if (failedAttempts >= 3) {
+        WiFi.disconnect(false, false);
+        scanAvailableWiFi();
+        Serial.printf("[WiFi] Mencoba kembali ke SSID: %s\n", wifiSSID.c_str());
+        WiFi.begin(wifiSSID.c_str(), wifiPassword.c_str());
+        failedAttempts = 0;
+      } else {
+        WiFi.reconnect();
+      }
+      lastStatusLog = millis();
+    }
+  }
+
+  Serial.printf("\n[WiFi] Terhubung! IP ESP: %s\n", WiFi.localIP().toString().c_str());
 }
 
 void sendCommandResult(const char* command, bool success, const char* message) {
@@ -232,25 +295,7 @@ void setup() {
     Serial.println("[CONFIG] Menggunakan konfigurasi bawaan");
   }
 
-  WiFi.mode(WIFI_STA);
-  // WiFi.setTxPower(WIFI_POWER_8_5dBm);
-  WiFi.setAutoReconnect(true);
-  WiFi.begin(wifiSSID.c_str(), wifiPassword.c_str());
-  Serial.print("Menghubungkan ke WiFi");
-
-  unsigned long wifiWaitStart = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - wifiWaitStart < 15000) {
-    delay(500);
-    Serial.print(".");
-  }
-  Serial.println();
-
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.print("WiFi terhubung! IP ESP: ");
-    Serial.println(WiFi.localIP());
-  } else {
-    Serial.println("[WiFi] Belum terhubung. Menunggu koneksi di loop.");
-  }
+  connectToWiFi();
 
   String url = "/ws?token=" + staticToken;
   webSocket.begin(ws_host, ws_port, url);
@@ -261,11 +306,42 @@ void setup() {
 }
 
 void loop() {
-  webSocket.loop();
-
   if (restartPending && static_cast<int32_t>(millis() - restartAt) >= 0) {
     ESP.restart();
   }
+
+  static bool wasConnected = true;
+  static unsigned long lastReconnectAttempt = 0;
+  static uint8_t failedReconnectAttempts = 0;
+  if (WiFi.status() != WL_CONNECTED) {
+    if (wasConnected) {
+      Serial.println("[WiFi] Koneksi terputus; fungsi perangkat ditahan sampai tersambung kembali.");
+      wasConnected = false;
+    }
+    if (millis() - lastReconnectAttempt >= 10000) {
+      failedReconnectAttempts++;
+      Serial.printf("[WiFi] Percobaan koneksi ulang ke-%u gagal.\n", failedReconnectAttempts);
+      if (failedReconnectAttempts >= 3) {
+        WiFi.disconnect(false, false);
+        scanAvailableWiFi();
+        Serial.printf("[WiFi] Mencoba kembali ke SSID: %s\n", wifiSSID.c_str());
+        WiFi.begin(wifiSSID.c_str(), wifiPassword.c_str());
+        failedReconnectAttempts = 0;
+      } else {
+        WiFi.reconnect();
+      }
+      lastReconnectAttempt = millis();
+    }
+    return;
+  }
+
+  if (!wasConnected) {
+    Serial.printf("[WiFi] Terhubung kembali! IP ESP: %s\n", WiFi.localIP().toString().c_str());
+    wasConnected = true;
+    failedReconnectAttempts = 0;
+  }
+
+  webSocket.loop();
 
   if (Serial.available() > 0) {
     char pilihan = Serial.read();
