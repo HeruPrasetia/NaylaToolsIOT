@@ -12,7 +12,7 @@
 #include <Adafruit_Fingerprint.h>
 #include <LittleFS.h>
 
-#define FIRMWARE_VERSION 4
+#define FIRMWARE_VERSION 5
 
 // ---------------------------------------------------------
 // Konfigurasi Pin Wemos D1 Mini (ESP8266)
@@ -271,7 +271,14 @@ void sendWsLog(const char* level, const char* message) {
   }
 }
 
-void sendCommandResult(const char* command, bool success, const char* message, int fingerId = 0) {
+void sendCommandResult(
+  const char* command,
+  bool success,
+  const char* message,
+  int fingerId = 0,
+  int deletedCount = -1,
+  int failedCount = -1
+) {
   if (!webSocket.isConnected()) return;
 
   StaticJsonDocument<256> result;
@@ -281,6 +288,12 @@ void sendCommandResult(const char* command, bool success, const char* message, i
   result["message"] = message;
   if (fingerId > 0) {
     result["finger_id"] = fingerId;
+  }
+  if (deletedCount >= 0) {
+    result["deleted_count"] = deletedCount;
+  }
+  if (failedCount >= 0) {
+    result["failed_count"] = failedCount;
   }
 
   char jsonBuffer[256];
@@ -338,6 +351,80 @@ const char* updateDeviceSettings(JsonVariantConst rawSettings) {
     return "Gagal menyimpan konfigurasi ke LittleFS";
   }
   return nullptr;
+}
+
+void syncFingerDatabase(JsonVariantConst rawFingerIds) {
+  if (!rawFingerIds.is<JsonArrayConst>()) {
+    sendCommandResult("sync_finger", false, "Daftar Finger ID tidak valid");
+    return;
+  }
+
+  JsonArrayConst fingerIds = rawFingerIds.as<JsonArrayConst>();
+  if (fingerIds.size() > 63) {
+    sendCommandResult("sync_finger", false, "Jumlah Finger ID tidak valid");
+    return;
+  }
+
+  bool registeredSlots[64] = {};
+  for (JsonVariantConst rawFingerId : fingerIds) {
+    if (!rawFingerId.is<int>()) {
+      sendCommandResult("sync_finger", false, "Daftar Finger ID tidak valid");
+      return;
+    }
+
+    int fingerId = rawFingerId.as<int>();
+    if (fingerId < 1 || fingerId > 63) {
+      sendCommandResult("sync_finger", false, "Finger ID harus antara 1-63");
+      return;
+    }
+    registeredSlots[fingerId] = true;
+  }
+
+  lcdShowStatus("Sinkronisasi...", "Memeriksa sidik jari");
+  uint8_t deletedCount = 0;
+  uint8_t failedCount = 0;
+  for (int fingerId = 1; fingerId <= 63; fingerId++) {
+    uint8_t status = finger.loadModel(fingerId);
+    if (status == FINGERPRINT_NOTFOUND || status == FINGERPRINT_BADLOCATION) {
+      yield();
+      continue;
+    }
+    if (status != FINGERPRINT_OK) {
+      failedCount++;
+      yield();
+      continue;
+    }
+
+    if (!registeredSlots[fingerId]) {
+      if (finger.deleteModel(fingerId) == FINGERPRINT_OK) {
+        deletedCount++;
+      } else {
+        failedCount++;
+      }
+    }
+    yield();
+  }
+
+  String resultMessage;
+  if (deletedCount == 0 && failedCount == 0) {
+    resultMessage = "Data sidik jari sudah sinkron";
+  } else {
+    resultMessage = "Sinkron selesai. Hapus: " + String(deletedCount) +
+      ", gagal: " + String(failedCount);
+  }
+
+  lcdShowStatus("Sync Selesai", "Hapus: " + String(deletedCount) +
+    " Gagal: " + String(failedCount));
+  sendCommandResult(
+    "sync_finger",
+    failedCount == 0,
+    resultMessage.c_str(),
+    0,
+    deletedCount,
+    failedCount
+  );
+  delay(1500);
+  lcdShowStandby();
 }
 
 // ---------------------------------------------------------
@@ -528,7 +615,7 @@ void handleOtaUpdate(int targetVersion, const char* firmwareUrl) {
 }
 
 void handleWebSocketText(uint8_t* payload, size_t length) {
-  StaticJsonDocument<1024> command;
+  StaticJsonDocument<2048> command;
   DeserializationError error = deserializeJson(command, payload, length);
   if (error) return;
 
@@ -579,6 +666,8 @@ void handleWebSocketText(uint8_t* payload, size_t length) {
     }
     delay(1500);
     lcdShowStandby();
+  } else if (strcmp(commandName, "sync_finger") == 0) {
+    syncFingerDatabase(command["finger_ids"]);
   } else if (strcmp(commandName, "format") == 0) {
     if (finger.emptyDatabase() == FINGERPRINT_OK) {
       lcdShowStatus("FORMAT SUKSES", "Memori Kosong");

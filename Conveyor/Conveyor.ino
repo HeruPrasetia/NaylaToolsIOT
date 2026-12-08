@@ -1,7 +1,9 @@
 #include <ESP8266WiFi.h>
+#include <ESP8266HTTPClient.h>
+#include <ESP8266httpUpdate.h>
+#include <WiFiClientSecureBearSSL.h>
 #include <WebSocketsClient.h>
 #include <ArduinoJson.h>
-#include <ArduinoOTA.h>
 #include <LittleFS.h>
 #include <MD_Parola.h>
 #include <MD_MAX72xx.h>
@@ -13,9 +15,7 @@
 
 #define KELEMBAPAN A0
 #define CONFIG_FILE "/database.json"
-#define CURRENT_VERSION "1.0.0"
-#define VERSION_URL "http://iot.poradaan.com/versions.txt"
-#define UPDATE_URL "http://iot.poradaan.com/update.bin"
+#define FIRMWARE_VERSION 1 // Samakan dengan versi firmware di Master Device
 #define HARDWARE_TYPE MD_MAX72XX::FC16_HW
 #define MAX_DEVICES 4 // Sesuaikan jumlah kotak 8x8 kamu
 
@@ -408,6 +408,66 @@ void sendCommandResult(const char* command, bool success, const char* message) {
   webSocket.sendTXT(jsonBuffer);
 }
 
+void handleOtaUpdate(int targetVersion, const char* firmwareUrl) {
+  if (targetVersion <= 0) {
+    sendCommandResult("ota_update", false, "Versi firmware tujuan tidak valid");
+    return;
+  }
+  if (!firmwareUrl || strlen(firmwareUrl) == 0) {
+    sendCommandResult("ota_update", false, "URL firmware kosong");
+    return;
+  }
+  if (strncmp(firmwareUrl, "https://", 8) != 0 && strncmp(firmwareUrl, "http://", 7) != 0) {
+    sendCommandResult("ota_update", false, "URL firmware harus menggunakan HTTP atau HTTPS");
+    return;
+  }
+
+  if (targetVersion == FIRMWARE_VERSION) {
+    String message = "Versi firmware sudah sesuai (v" + String(FIRMWARE_VERSION) + ")";
+    sendCommandResult("ota_update", true, message.c_str());
+    return;
+  }
+
+  Serial.printf(
+    "[OTA] Memulai update firmware v%d -> v%d dari %s\n",
+    FIRMWARE_VERSION,
+    targetVersion,
+    firmwareUrl
+  );
+  showDisplayMessage("OTA update v" + String(FIRMWARE_VERSION) + " -> v" + String(targetVersion));
+
+  ESPhttpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  ESPhttpUpdate.rebootOnUpdate(true);
+
+  t_httpUpdate_return result;
+  if (strncmp(firmwareUrl, "https://", 8) == 0) {
+    BearSSL::WiFiClientSecure secureClient;
+    secureClient.setInsecure();
+    result = ESPhttpUpdate.update(secureClient, firmwareUrl);
+  } else {
+    WiFiClient client;
+    result = ESPhttpUpdate.update(client, firmwareUrl);
+  }
+
+  switch (result) {
+    case HTTP_UPDATE_FAILED: {
+      String message = "OTA gagal (" + String(ESPhttpUpdate.getLastError()) +
+        "): " + ESPhttpUpdate.getLastErrorString();
+      Serial.println("[OTA] " + message);
+      showDisplayMessage(message);
+      sendCommandResult("ota_update", false, message.c_str());
+      break;
+    }
+    case HTTP_UPDATE_NO_UPDATES:
+      showDisplayMessage("Tidak ada update OTA");
+      sendCommandResult("ota_update", false, "Tidak ada pembaruan firmware");
+      break;
+    case HTTP_UPDATE_OK:
+      Serial.println("[OTA] Update berhasil; perangkat akan restart");
+      break;
+  }
+}
+
 void handleWebSocketText(uint8_t* payload, size_t length) {
   StaticJsonDocument<1024> command;
   DeserializationError error = deserializeJson(command, payload, length);
@@ -443,6 +503,10 @@ void handleWebSocketText(uint8_t* payload, size_t length) {
     sendCommandResult(commandName, true, "Pengaturan tersimpan; device akan restart");
     restartPending = true;
     restartAt = millis() + 1000;
+  } else if (strcmp(commandName, "ota_update") == 0) {
+    int targetVersion = command["firmware_version"] | 0;
+    const char* firmwareUrl = command["firmware_url"] | "";
+    handleOtaUpdate(targetVersion, firmwareUrl);
   } else {
     showDisplayMessage("[WS] Perintah tidak dikenal");
     sendCommandResult(commandName, false, "Perintah perangkat tidak dikenal");
@@ -594,13 +658,16 @@ void webSocketEvent(WStype_t type, uint8_t * payload, size_t length) {
       showDisplayMessage("[WS] Terputus dari server!");
       break;
 
-    case WStype_CONNECTED:
+    case WStype_CONNECTED: {
       Serial.printf("[WS] Terhubung ke server: %s\n", payload);
       showDisplayMessage("[WS] Terhubung ke server!");
       sendCounterUpdate();
       // Kirim event awal saat terkoneksi
-      webSocket.sendTXT("{\"type\":\"device_ready\",\"device\":\"Conveyor_ESP8266\",\"status\":\"online\"}");
+      String readyPayload = String("{\"type\":\"device_ready\",\"device\":\"Conveyor_ESP8266\",\"status\":\"online\",\"firmware_version\":") +
+        String(FIRMWARE_VERSION) + "}";
+      webSocket.sendTXT(readyPayload);
       break;
+    }
 
     case WStype_TEXT:
       Serial.printf("[WS] Pesan diterima (%u bytes)\n", length);
@@ -682,6 +749,7 @@ void loop() {
       telemetry["reset_reason"] = resetRsn;
       telemetry["counter_barang"] = counterBarangMasuk;
       telemetry["calibration_factor"] = calibration_factor;
+      telemetry["firmware_version"] = FIRMWARE_VERSION;
       telemetry["uptime"] = millis() / 1000;
 
       char jsonBuffer[640];
