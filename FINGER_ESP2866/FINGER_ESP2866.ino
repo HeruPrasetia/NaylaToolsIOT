@@ -3,6 +3,7 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <ESP8266WiFi.h>
+#include <ESP8266WebServer.h>
 #include <ESP8266HTTPClient.h>
 #include <ESP8266httpUpdate.h>
 #include <WiFiClientSecureBearSSL.h>
@@ -33,8 +34,8 @@ SoftwareSerial mySerial(R558_RX_PIN, R558_TX_PIN);
 Adafruit_Fingerprint finger = Adafruit_Fingerprint(&mySerial);
 WebSocketsClient webSocket;
 
-const char* ws_host = "192.168.1.19";
-const int ws_port = 3003;
+const char* defaultWsHost = "192.168.1.19";
+const int defaultWsPort = 3003;
 
 // Ubah token ini sesuai token device yang terdaftar di menu Master Device.
 const char* defaultStaticToken = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyX2lkIjoxLCJkZXZpY2VfaWQiOjIsInVzZXJfbmFtZSI6IkFCU0VOU0kiLCJsb2thc2lfaWQiOjEsInBlcnVzYWhhYW5faWQiOiIxIiwibmFtYV9wZXJ1c2FoYWFuIjoiTmF5bGFUb29scyIsImVtYWlsIjoiaGVydS5wcmFzZXRpQGdtYWlsLmNvbSIsIm5hbWFfZGF0YWJhc2UiOiJlbmNfTktITGxxc2VmOGlXMnhlanNiQ3BfU3VuT2ZrNVJ3UGx1eFQ2RGtnV1RQWi1fMUFVOUVJM2dUMkQiLCJpYXQiOjE3OTU5MzgxOTR9.xusVUEpi38nSyIXIb0ITsfuemgYxpjhYuPz-M7ekkVE";
@@ -43,9 +44,17 @@ StaticJsonDocument<1024> config;
 String wifiSSID = "Anerira";
 String wifiPassword = "naylatools.com";
 String staticToken = defaultStaticToken;
+String wsHost = defaultWsHost;
+uint16_t wsPort = defaultWsPort;
+ESP8266WebServer configServer(80);
 bool configStorageReady = false;
 bool restartPending = false;
 unsigned long restartAt = 0;
+bool configServerStarted = false;
+bool accessPointStarted = false;
+bool webSocketStarted = false;
+unsigned long webSocketFallbackAt = 0;
+String accessPointPassword;
 
 // ---------------------------------------------------------
 // Helper tampilan OLED 128x64
@@ -97,6 +106,12 @@ void lcdShowStatus(const String& line0, const String& line1) {
 }
 
 void lcdShowStandby() {
+  if (accessPointStarted) {
+    lcdShowStatus("Mode Konfigurasi", WiFi.softAPIP().toString());
+    finger.LEDcontrol(FINGERPRINT_LED_OFF, 0, FINGERPRINT_LED_BLUE, 0);
+    return;
+  }
+
   String statusWs = webSocket.isConnected() ? "ONLINE" : "OFFLINE";
   lcdShowStatus("ABSENSI V" + String(FIRMWARE_VERSION), "Tempel Jari...");
   finger.LEDcontrol(FINGERPRINT_LED_OFF, 0, FINGERPRINT_LED_BLUE, 0);
@@ -111,12 +126,18 @@ void menuHapusJari();
 void menuFormatDatabase();
 void webSocketEvent(WStype_t type, uint8_t* payload, size_t length);
 void handleWebSocketText(uint8_t* payload, size_t length);
+void beginWebSocket();
+void startAccessPoint();
+void handleConfigurationPage();
+void handleConfigurationSave();
 
 void setDefaultConfig() {
   config.clear();
   config["token"] = defaultStaticToken;
   config["wifissid"] = "Anerira";
   config["wifipwd"] = "naylatools.com";
+  config["wshost"] = defaultWsHost;
+  config["wsport"] = defaultWsPort;
 }
 
 bool saveConfig() {
@@ -127,6 +148,8 @@ bool saveConfig() {
   config["token"] = staticToken;
   config["wifissid"] = wifiSSID;
   config["wifipwd"] = wifiPassword;
+  config["wshost"] = wsHost;
+  config["wsport"] = wsPort;
 
   File configFile = LittleFS.open(CONFIG_FILE, "w");
   if (!configFile) {
@@ -178,10 +201,20 @@ bool loadConfig() {
     config["wifipwd"] = "naylatools.com";
     shouldSave = true;
   }
+  if (!config["wshost"].is<const char*>() || config["wshost"].as<String>().length() == 0) {
+    config["wshost"] = defaultWsHost;
+    shouldSave = true;
+  }
+  if (!config["wsport"].is<int>() || config["wsport"].as<int>() < 1 || config["wsport"].as<int>() > 65535) {
+    config["wsport"] = defaultWsPort;
+    shouldSave = true;
+  }
 
   staticToken = config["token"].as<String>();
   wifiSSID = config["wifissid"].as<String>();
   wifiPassword = config["wifipwd"].as<String>();
+  wsHost = config["wshost"].as<String>();
+  wsPort = config["wsport"].as<uint16_t>();
 
   if (shouldSave) {
     saveConfig();
@@ -216,7 +249,7 @@ void scanAvailableWiFi() {
   WiFi.scanDelete();
 }
 
-void connectToWiFi() {
+bool connectToWiFi() {
   lcdShowStatus("Menghubungkan...", wifiSSID);
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
@@ -224,37 +257,212 @@ void connectToWiFi() {
   WiFi.begin(wifiSSID.c_str(), wifiPassword.c_str());
   Serial.printf("[WiFi] Menghubungkan ke %s", wifiSSID.c_str());
 
-  unsigned long lastStatusLog = millis();
-  uint8_t failedAttempts = 0;
-  while (WiFi.status() != WL_CONNECTED) {
+  unsigned long connectStartedAt = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - connectStartedAt < 30000) {
     delay(500);
     Serial.print(".");
     yield();
-
-    if (millis() - lastStatusLog >= 10000) {
-      failedAttempts++;
-      Serial.printf(
-        "\n[WiFi] Percobaan koneksi ke-%u belum berhasil (status=%d).\n",
-        failedAttempts,
-        WiFi.status()
-      );
-      if (failedAttempts >= 3) {
-        WiFi.disconnect(false);
-        scanAvailableWiFi();
-        Serial.printf("[WiFi] Mencoba kembali ke SSID: %s\n", wifiSSID.c_str());
-        WiFi.begin(wifiSSID.c_str(), wifiPassword.c_str());
-        failedAttempts = 0;
-      } else {
-        WiFi.reconnect();
-      }
-      lastStatusLog = millis();
-    }
   }
 
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.printf("\n[WiFi] Gagal terhubung (status=%d).\n", WiFi.status());
+    return false;
+  }
   String ipStr = WiFi.localIP().toString();
   Serial.printf("\n[WiFi] Terhubung! IP ESP: %s\n", ipStr.c_str());
   lcdShowStatus("WiFi Terhubung!", ipStr);
   delay(1200);
+  return true;
+}
+
+String escapeHtml(const String& value) {
+  String escaped;
+  escaped.reserve(value.length());
+  for (size_t i = 0; i < value.length(); i++) {
+    switch (value[i]) {
+      case '&': escaped += F("&amp;"); break;
+      case '<': escaped += F("&lt;"); break;
+      case '>': escaped += F("&gt;"); break;
+      case '"': escaped += F("&quot;"); break;
+      case '\'': escaped += F("&#39;"); break;
+      default: escaped += value[i]; break;
+    }
+  }
+  return escaped;
+}
+
+bool authenticateConfigRequest() {
+  if (configServer.authenticate("admin", accessPointPassword.c_str())) {
+    return true;
+  }
+  configServer.requestAuthentication(BASIC_AUTH, "Poradaan Fingerprint Config");
+  return false;
+}
+
+void handleConfigurationPage() {
+  if (!authenticateConfigRequest()) return;
+
+  String page = F(
+    "<!doctype html><html lang='id'><meta charset='utf-8'>"
+    "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+    "<title>Konfigurasi Fingerprint</title>"
+    "<style>body{font:16px sans-serif;max-width:560px;margin:32px auto;padding:0 16px}"
+    "label{display:block;margin:16px 0 6px}input{box-sizing:border-box;width:100%;padding:10px}"
+    "button{margin-top:20px;padding:12px;width:100%}.hint{color:#555;font-size:14px}</style>"
+    "<h2>Konfigurasi Poradaan Fingerprint</h2>"
+    "<p>Perubahan disimpan ke LittleFS dan perangkat akan restart.</p>"
+    "<form method='post' action='/save'>"
+    "<label>SSID WiFi</label><input name='wifissid' maxlength='32' required value='"
+  );
+  page += escapeHtml(wifiSSID);
+  page += F(
+    "'><label>Password WiFi</label><input type='password' name='wifipwd' maxlength='64' "
+    "placeholder='Kosongkan jika tidak diubah'>"
+    "<label><input type='checkbox' name='clear_wifi_password' value='yes' style='width:auto'>"
+    " Hapus password (untuk WiFi terbuka)</label>"
+    "<label>Host/IP WebSocket</label><input name='wshost' maxlength='253' required value='"
+  );
+  page += escapeHtml(wsHost);
+  page += F(
+    "'><label>Port WebSocket</label><input type='number' name='wsport' min='1' max='65535' required value='"
+  );
+  page += String(wsPort);
+  page += F(
+    "'><label>Token device</label><input type='password' name='token' "
+    "placeholder='Kosongkan jika tidak diubah'>"
+    "<button type='submit'>Simpan dan restart</button></form>"
+    "<p class='hint'>WebSocket memakai path /ws?token=... . Login: admin / password AP "
+    "(lihat Serial Monitor).</p></html>"
+  );
+  configServer.send(200, "text/html; charset=utf-8", page);
+}
+
+void handleConfigurationSave() {
+  if (!authenticateConfigRequest()) return;
+
+  String nextSSID = configServer.arg("wifissid");
+  String nextPassword = wifiPassword;
+  String nextToken = staticToken;
+  String nextWsHost = configServer.arg("wshost");
+  String portValue = configServer.arg("wsport");
+  long nextWsPort = 0;
+  bool validPort = portValue.length() > 0;
+  for (size_t i = 0; i < portValue.length(); i++) {
+    if (portValue[i] < '0' || portValue[i] > '9') {
+      validPort = false;
+      break;
+    }
+    nextWsPort = nextWsPort * 10 + (portValue[i] - '0');
+    if (nextWsPort > 65535) {
+      validPort = false;
+      break;
+    }
+  }
+
+  if (nextSSID.length() == 0 || nextSSID.length() > 32) {
+    configServer.send(400, "text/plain; charset=utf-8", "SSID WiFi tidak valid");
+    return;
+  }
+  if (nextWsHost.length() == 0 || nextWsHost.length() > 253) {
+    configServer.send(400, "text/plain; charset=utf-8", "Host WebSocket tidak valid");
+    return;
+  }
+  if (!validPort || nextWsPort < 1 || nextWsPort > 65535) {
+    configServer.send(400, "text/plain; charset=utf-8", "Port WebSocket harus 1-65535");
+    return;
+  }
+  if (configServer.hasArg("clear_wifi_password")) {
+    nextPassword = "";
+  } else if (configServer.arg("wifipwd").length() > 0) {
+    nextPassword = configServer.arg("wifipwd");
+  }
+  if (configServer.arg("token").length() > 0) {
+    nextToken = configServer.arg("token");
+  }
+  if (nextToken.length() == 0) {
+    configServer.send(400, "text/plain; charset=utf-8", "Token device tidak boleh kosong");
+    return;
+  }
+
+  String previousSSID = wifiSSID;
+  String previousPassword = wifiPassword;
+  String previousToken = staticToken;
+  String previousWsHost = wsHost;
+  uint16_t previousWsPort = wsPort;
+  wifiSSID = nextSSID;
+  wifiPassword = nextPassword;
+  staticToken = nextToken;
+  wsHost = nextWsHost;
+  wsPort = static_cast<uint16_t>(nextWsPort);
+  if (!saveConfig()) {
+    wifiSSID = previousSSID;
+    wifiPassword = previousPassword;
+    staticToken = previousToken;
+    wsHost = previousWsHost;
+    wsPort = previousWsPort;
+    configServer.send(500, "text/plain; charset=utf-8", "Gagal menyimpan konfigurasi ke LittleFS");
+    return;
+  }
+
+  configServer.send(
+    200,
+    "text/html; charset=utf-8",
+    "<!doctype html><html lang='id'><meta charset='utf-8'><h2>Konfigurasi tersimpan</h2>"
+    "<p>Perangkat akan restart dalam 2 detik. Hubungkan kembali ke WiFi yang baru.</p></html>"
+  );
+  restartPending = true;
+  restartAt = millis() + 2000;
+}
+
+void startConfigurationServer() {
+  if (configServerStarted) return;
+
+  String chipId = String(ESP.getChipId(), HEX);
+  while (chipId.length() < 6) chipId = "0" + chipId;
+  accessPointPassword = "NT" + chipId;
+
+  configServer.on("/", HTTP_GET, handleConfigurationPage);
+  configServer.on("/generate_204", HTTP_GET, handleConfigurationPage);
+  configServer.on("/hotspot-detect.html", HTTP_GET, handleConfigurationPage);
+  configServer.on("/save", HTTP_POST, handleConfigurationSave);
+  configServer.onNotFound([]() {
+    configServer.sendHeader("Location", "/", true);
+    configServer.send(302, "text/plain", "");
+  });
+  configServer.begin();
+  configServerStarted = true;
+  Serial.printf("[CONFIG] Web server aktif di port 80. Login admin / %s\n", accessPointPassword.c_str());
+}
+
+void startAccessPoint() {
+  if (accessPointStarted) return;
+  startConfigurationServer();
+  WiFi.mode(WIFI_AP_STA);
+
+  String chipId = String(ESP.getChipId(), HEX);
+  while (chipId.length() < 4) chipId = "0" + chipId;
+  String apSSID = "Poradaan-Finger-" + chipId.substring(chipId.length() - 4);
+  if (!WiFi.softAP(apSSID.c_str(), accessPointPassword.c_str())) {
+    Serial.println("[AP] Gagal mengaktifkan access point konfigurasi");
+    return;
+  }
+
+  accessPointStarted = true;
+  String ipStr = WiFi.softAPIP().toString();
+  Serial.printf("[AP] SSID: %s | Password: %s | Buka http://%s\n", apSSID.c_str(), accessPointPassword.c_str(), ipStr.c_str());
+  lcdShowStatus("Mode Konfigurasi", ipStr);
+}
+
+void beginWebSocket() {
+  if (webSocketStarted || WiFi.status() != WL_CONNECTED) return;
+
+  String url = "/ws?token=" + staticToken;
+  webSocket.begin(wsHost.c_str(), wsPort, url);
+  webSocket.onEvent(webSocketEvent);
+  webSocket.setReconnectInterval(5000);
+  webSocketStarted = true;
+  webSocketFallbackAt = millis() + 30000;
+  Serial.printf("[WS] Menghubungkan ke %s:%u\n", wsHost.c_str(), wsPort);
 }
 
 void sendWsLog(const char* level, const char* message) {
@@ -321,6 +529,8 @@ const char* updateDeviceSettings(JsonVariantConst rawSettings) {
   String nextSSID = wifiSSID;
   String nextPassword = wifiPassword;
   String nextToken = staticToken;
+  String nextWsHost = wsHost;
+  uint16_t nextWsPort = wsPort;
 
   if (settings.containsKey("wifissid")) {
     if (!settings["wifissid"].is<const char*>()) return "SSID WiFi tidak valid";
@@ -336,18 +546,36 @@ const char* updateDeviceSettings(JsonVariantConst rawSettings) {
     return "Token device tidak valid";
   }
   nextToken = settings["token"].as<const char*>();
+  if (settings.containsKey("wshost")) {
+    if (!settings["wshost"].is<const char*>() || strlen(settings["wshost"]) == 0) {
+      return "Host WebSocket tidak valid";
+    }
+    nextWsHost = settings["wshost"].as<const char*>();
+  }
+  if (settings.containsKey("wsport")) {
+    if (!settings["wsport"].is<int>()) return "Port WebSocket tidak valid";
+    int value = settings["wsport"].as<int>();
+    if (value < 1 || value > 65535) return "Port WebSocket harus 1-65535";
+    nextWsPort = static_cast<uint16_t>(value);
+  }
 
   String previousSSID = wifiSSID;
   String previousPassword = wifiPassword;
   String previousToken = staticToken;
+  String previousWsHost = wsHost;
+  uint16_t previousWsPort = wsPort;
   wifiSSID = nextSSID;
   wifiPassword = nextPassword;
   staticToken = nextToken;
+  wsHost = nextWsHost;
+  wsPort = nextWsPort;
 
   if (!saveConfig()) {
     wifiSSID = previousSSID;
     wifiPassword = previousPassword;
     staticToken = previousToken;
+    wsHost = previousWsHost;
+    wsPort = previousWsPort;
     return "Gagal menyimpan konfigurasi ke LittleFS";
   }
   return nullptr;
@@ -691,11 +919,13 @@ void webSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
   switch (type) {
     case WStype_DISCONNECTED:
       Serial.println("[WS] Terputus dari server!");
+      if (webSocketFallbackAt == 0) webSocketFallbackAt = millis() + 30000;
       lcdShowStandby();
       break;
 
     case WStype_CONNECTED: {
       Serial.printf("[WS] Terhubung ke server: %s\n", payload);
+      webSocketFallbackAt = 0;
       String readyPayload = String("{\"type\":\"device_ready\",\"device\":\"Fingerprint_ESP8266\",\"status\":\"online\",\"firmware_version\":") + String(FIRMWARE_VERSION) + "}";
       webSocket.sendTXT(readyPayload);
       lcdShowStandby();
@@ -728,7 +958,7 @@ void setup() {
   Wire.begin(OLED_SDA_PIN, OLED_SCL_PIN);
   if (oled.begin(SSD1306_SWITCHCAPVCC, OLED_I2C_ADDRESS)) {
     oledReady = true;
-    lcdShowStatus("NaylaTools IoT", "Inisialisasi...");
+    lcdShowStatus("Poradaan IoT", "Inisialisasi...");
   } else {
     Serial.println("[OLED] Gagal inisialisasi SSD1306 pada alamat I2C 0x3C");
   }
@@ -762,12 +992,13 @@ void setup() {
     Serial.println("[CONFIG] Menggunakan konfigurasi bawaan");
   }
 
-  connectToWiFi();
-
-  String url = "/ws?token=" + staticToken;
-  webSocket.begin(ws_host, ws_port, url);
-  webSocket.onEvent(webSocketEvent);
-  webSocket.setReconnectInterval(5000);
+  bool wifiConnected = connectToWiFi();
+  startConfigurationServer();
+  if (wifiConnected) {
+    beginWebSocket();
+  } else {
+    startAccessPoint();
+  }
 
   lcdShowStandby();
   tampilkanMenu();
@@ -778,8 +1009,11 @@ void loop() {
     ESP.restart();
   }
 
+  if (configServerStarted) configServer.handleClient();
+
   static bool wasConnected = true;
   static unsigned long lastReconnectAttempt = 0;
+  static unsigned long wifiDisconnectedAt = 0;
   static uint8_t failedReconnectAttempts = 0;
 
   if (WiFi.status() != WL_CONNECTED) {
@@ -787,6 +1021,10 @@ void loop() {
       Serial.println("[WiFi] Koneksi terputus; mencoba menyambung kembali...");
       lcdShowStatus("WiFi Terputus!", "Menyambung...");
       wasConnected = false;
+      wifiDisconnectedAt = millis();
+    }
+    if (wifiDisconnectedAt > 0 && millis() - wifiDisconnectedAt >= 30000) {
+      startAccessPoint();
     }
     if (millis() - lastReconnectAttempt >= 10000) {
       failedReconnectAttempts++;
@@ -813,7 +1051,17 @@ void loop() {
     lcdShowStandby();
   }
 
-  webSocket.loop();
+  if (!webSocketStarted) beginWebSocket();
+  if (webSocketStarted) webSocket.loop();
+  if (
+    !webSocket.isConnected() &&
+    webSocketFallbackAt != 0 &&
+    static_cast<int32_t>(millis() - webSocketFallbackAt) >= 0
+  ) {
+    Serial.println("[WS] Belum terhubung setelah 30 detik; mengaktifkan AP konfigurasi.");
+    webSocketFallbackAt = 0;
+    startAccessPoint();
+  }
 
   // Cek perintah dari Serial Monitor (opsional untuk maintenance via USB)
   if (Serial.available() > 0) {
