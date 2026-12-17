@@ -434,9 +434,7 @@ void handleConfigurationSave() {
 void startConfigurationServer() {
   if (configServerStarted) return;
 
-  String chipId = String(ESP.getChipId(), HEX);
-  while (chipId.length() < 6) chipId = "0" + chipId;
-  accessPointPassword = "NT" + chipId;
+  accessPointPassword = "poradaan";
   configServer.on("/", HTTP_GET, handleConfigurationPage);
   configServer.on("/generate_204", HTTP_GET, handleConfigurationPage);
   configServer.on("/hotspot-detect.html", HTTP_GET, handleConfigurationPage);

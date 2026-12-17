@@ -34,8 +34,8 @@ SoftwareSerial mySerial(R558_RX_PIN, R558_TX_PIN);
 Adafruit_Fingerprint finger = Adafruit_Fingerprint(&mySerial);
 WebSocketsClient webSocket;
 
-const char* defaultWsHost = "192.168.1.19";
-const int defaultWsPort = 3003;
+const char* defaultWsHost = "ws.poradaan.com";
+const int defaultWsPort = 80;
 
 // Ubah token ini sesuai token device yang terdaftar di menu Master Device.
 const char* defaultStaticToken = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyX2lkIjoxLCJkZXZpY2VfaWQiOjIsInVzZXJfbmFtZSI6IkFCU0VOU0kiLCJsb2thc2lfaWQiOjEsInBlcnVzYWhhYW5faWQiOiIxIiwibmFtYV9wZXJ1c2FoYWFuIjoiTmF5bGFUb29scyIsImVtYWlsIjoiaGVydS5wcmFzZXRpQGdtYWlsLmNvbSIsIm5hbWFfZGF0YWJhc2UiOiJlbmNfTktITGxxc2VmOGlXMnhlanNiQ3BfU3VuT2ZrNVJ3UGx1eFQ2RGtnV1RQWi1fMUFVOUVJM2dUMkQiLCJpYXQiOjE3OTU5MzgxOTR9.xusVUEpi38nSyIXIb0ITsfuemgYxpjhYuPz-M7ekkVE";
@@ -417,9 +417,7 @@ void handleConfigurationSave() {
 void startConfigurationServer() {
   if (configServerStarted) return;
 
-  String chipId = String(ESP.getChipId(), HEX);
-  while (chipId.length() < 6) chipId = "0" + chipId;
-  accessPointPassword = "NT" + chipId;
+  accessPointPassword = "poradaan";
 
   configServer.on("/", HTTP_GET, handleConfigurationPage);
   configServer.on("/generate_204", HTTP_GET, handleConfigurationPage);
@@ -957,6 +955,7 @@ void setup() {
   // Inisialisasi OLED I2C pada D2 (SDA) dan D1 (SCL)
   Wire.begin(OLED_SDA_PIN, OLED_SCL_PIN);
   if (oled.begin(SSD1306_SWITCHCAPVCC, OLED_I2C_ADDRESS)) {
+    oled.setRotation(2);
     oledReady = true;
     lcdShowStatus("Poradaan IoT", "Inisialisasi...");
   } else {
