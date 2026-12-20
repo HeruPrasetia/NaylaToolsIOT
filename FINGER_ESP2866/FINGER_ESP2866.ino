@@ -13,7 +13,7 @@
 #include <Adafruit_Fingerprint.h>
 #include <LittleFS.h>
 
-#define FIRMWARE_VERSION 5
+#define FIRMWARE_VERSION 6
 
 // ---------------------------------------------------------
 // Konfigurasi Pin Wemos D1 Mini (ESP8266)
